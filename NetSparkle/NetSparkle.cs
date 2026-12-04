@@ -143,6 +143,8 @@ namespace NetSparkle
         private WebClient _webDownloadClient;
         private Process _installerProcess;
         private AppCastItem _itemBeingDownloaded;
+        private AppCastItem _itemReadyToInstall;
+        private int _downloadGeneration;
         private bool _hasAttemptedFileRedownload;
         private UpdateInfo _latestDownloadedUpdateInfo;
         private IUIFactory _uiFactory;
@@ -492,6 +494,43 @@ namespace NetSparkle
             get => this._externalMsiInstallerUrl;
             set => this._externalMsiInstallerUrl = value;
         }
+
+        /// <summary>
+        /// When <c>true</c>, a downloaded installer is run only if Windows reports a valid, trusted
+        /// Authenticode signature for it and, when <see cref="TrustedInstallerCertificateSubjects"/> is
+        /// set, only if that signature was made by one of those signers. The check is made by Windows and
+        /// does not depend on the app-cast DSA signature, so it also protects an application that runs
+        /// with <see cref="Enums.SecurityMode.Unsafe"/>. Default <c>false</c>.
+        /// When it is on, an installer without an Authenticode signature is never run.
+        /// <para>
+        /// The installer is checked when the download finishes and again just before it is started. It is
+        /// started by a script after the application has exited, so a program that can already write to
+        /// the download folder of the user can still replace the file after the last check.
+        /// </para>
+        /// </summary>
+        public bool VerifyInstallerCodeSignature { get; set; } = false;
+
+        /// <summary>
+        /// Signers the downloaded installer must be signed by when <see cref="VerifyInstallerCodeSignature"/>
+        /// is on. An entry of 40 or 64 hexadecimal characters is the SHA-1 thumbprint or the SHA-256 hash of
+        /// the signing certificate. Any other entry is the certificate's common name, written bare
+        /// (<c>"Contoso Ltd"</c>) or as <c>"CN=Contoso Ltd"</c> and compared exactly, ignoring case.
+        /// <para>
+        /// A certificate hash identifies one certificate and must be updated when the certificate is renewed.
+        /// A common name survives renewal but is weaker: it accepts any certificate with that name that
+        /// chains to a root this computer trusts, and every file that publisher has ever signed.
+        /// </para>
+        /// When <c>null</c> or empty, any installer with a valid, trusted signature is accepted.
+        /// </summary>
+        public IReadOnlyList<string> TrustedInstallerCertificateSubjects { get; set; }
+
+        /// <summary>
+        /// When <see cref="VerifyInstallerCodeSignature"/> is on, whether Windows is asked to check the
+        /// installer's certificate chain for revocation, which may need network access. What happens when a
+        /// revocation server cannot be reached is decided by the Windows Authenticode policy of the user;
+        /// by default such a certificate is still accepted. Default <c>true</c>.
+        /// </summary>
+        public bool CheckInstallerCertificateRevocation { get; set; } = true;
 
         #endregion
 
@@ -923,6 +962,8 @@ namespace NetSparkle
             }
             LogWriter.PrintMessage("Preparing to download {0}", item.DownloadLink);
             _itemBeingDownloaded = item;
+            _itemReadyToInstall = item;
+            _downloadGeneration++;
             _downloadTempFileName = await DownloadPathForAppCastItem(item);
             // Make sure the file doesn't already exist on disk. If it's already downloaded and the
             // DSA signature checks out, don't redownload the file!
@@ -1115,6 +1156,7 @@ namespace NetSparkle
                     var result = DSAChecker.VerifyDSASignatureFile(item.DownloadDSASignature, path);
                     if (result == ValidationResult.Valid || result == ValidationResult.Unchecked)
                     {
+                        _itemReadyToInstall = item;
                         await RunDownloadedInstaller(path);
                     }
                 }
@@ -1170,22 +1212,94 @@ namespace NetSparkle
             throw new InvalidDataException("Unknown installer format");
         }
 
+        private const string InvalidInstallerSignatureMessage = "Downloaded file has invalid signature!";
+
+        // Names of the environment variables that carry the verified paths into the launch script.
+        private const string InstallerPathVariable = "NETSPARKLE_INSTALLER";
+        private const string ExternalInstallerPathVariable = "NETSPARKLE_EXTERNAL_INSTALLER";
+
+        /// <summary>
+        /// Checks that a file is safe to execute as an installer. When <see cref="VerifyInstallerCodeSignature"/>
+        /// is off, every file is accepted; otherwise the file must carry a valid, trusted Authenticode
+        /// signature from one of <see cref="TrustedInstallerCertificateSubjects"/> (any trusted signer when
+        /// that list is empty). Override to add your own policy.
+        /// </summary>
+        /// <param name="installerPath">Full path to the file about to be run.</param>
+        /// <param name="failureReason">On failure, a short reason safe to log (no path, no secret).</param>
+        /// <returns><c>true</c> when the file may be executed.</returns>
+        protected virtual bool VerifyInstaller(string installerPath, out string failureReason)
+        {
+            if (!VerifyInstallerCodeSignature)
+            {
+                failureReason = string.Empty;
+                return true;
+            }
+
+            return AuthenticodeVerifier.Verify(installerPath, TrustedInstallerCertificateSubjects,
+                CheckInstallerCertificateRevocation, out failureReason);
+        }
+
         /// <summary>
         /// Runs the downloaded installer
         /// </summary>
         protected virtual async Task RunDownloadedInstaller(string downloadFilePath)
         {
             LogWriter.PrintMessage("Running downloaded installer");
-            // get the commandline 
+            AppCastItem item = _itemReadyToInstall;
+
+            // Last check before anything is executed. It runs off the calling (UI) thread because a
+            // revocation check can wait on the network.
+            string downloadFailureReason = null;
+            if (!await Task.Run(() => VerifyInstaller(downloadFilePath, out downloadFailureReason)))
+            {
+                ReportUntrustedInstaller(item, downloadFilePath, "downloaded installer", downloadFailureReason);
+                return;
+            }
+
+            // The external installer is only executed for an .msi download whose external file exists.
+            // That is decided here, once; GetInstallerCommand is then held to the same decision.
+            string externalInstallerPath = ExternalMsiInstallerPath;
+            bool isMsiDownload = ".msi".Equals(Path.GetExtension(downloadFilePath), StringComparison.CurrentCultureIgnoreCase);
+            bool externalInstallerWillRun = isMsiDownload
+                && !string.IsNullOrEmpty(externalInstallerPath)
+                && new FileInfo(externalInstallerPath).Exists;
+            if (externalInstallerWillRun)
+            {
+                string externalFailureReason = null;
+                if (!await Task.Run(() => VerifyInstaller(externalInstallerPath, out externalFailureReason)))
+                {
+                    ReportUntrustedInstaller(item, externalInstallerPath, "external installer", externalFailureReason);
+                    return;
+                }
+            }
+
+            // get the commandline
             string cmdLine = Environment.CommandLine;
             string workingDir = Environment.CurrentDirectory;
 
             // generate the batch file path
             string batchFilePath = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".cmd");
             string installerCmd;
+            string configuredExternalInstallerPath = ExternalMsiInstallerPath;
             try
             {
+                // An external installer that was not selected (and so not verified) above must not be
+                // picked up now, for example because its file appeared in the meantime.
+                if (isMsiDownload && !externalInstallerWillRun)
+                {
+                    ExternalMsiInstallerPath = null;
+                }
                 installerCmd = GetInstallerCommand(downloadFilePath);
+
+                // The script gets the verified paths through environment variables instead of as text:
+                // cmd.exe would expand %NAME% and !NAME! inside a path written into the script, so a
+                // crafted file name could make it run a different file than the one verified. The
+                // value of a !NAME! reference is not parsed again.
+                installerCmd = PassPathToScript(installerCmd, downloadFilePath, InstallerPathVariable);
+                if (externalInstallerWillRun)
+                {
+                    installerCmd = PassPathToScript(installerCmd, externalInstallerPath, ExternalInstallerPathVariable);
+                }
 
                 if (!string.IsNullOrEmpty(CustomInstallerArguments))
                     installerCmd += " " + CustomInstallerArguments;
@@ -1194,6 +1308,10 @@ namespace NetSparkle
             {
                 UIFactory?.ShowUnknownInstallerFormatMessage(downloadFilePath, _applicationIcon);
                 return;
+            }
+            finally
+            {
+                ExternalMsiInstallerPath = configuredExternalInstallerPath;
             }
 
             // generate the batch file                
@@ -1245,12 +1363,53 @@ namespace NetSparkle
                 StartInfo =
                         {
                             FileName = batchFilePath,
-                            WindowStyle = ProcessWindowStyle.Hidden
+                            WindowStyle = ProcessWindowStyle.Hidden,
+                            // Needed for Environment; this is already the default on .NET (Core).
+                            UseShellExecute = false
                         }
             };
+            _installerProcess.StartInfo.Environment[InstallerPathVariable] = downloadFilePath;
+            if (externalInstallerWillRun)
+            {
+                _installerProcess.StartInfo.Environment[ExternalInstallerPathVariable] = externalInstallerPath;
+            }
             // start the installer process. the batch file will wait for the host app to close before starting.
             _installerProcess.Start();
             await QuitApplication();
+        }
+
+        /// <summary>
+        /// Replaces a path in the installer command with a reference to an environment variable.
+        /// Throws InvalidDataException when the command does not contain the path as given (an
+        /// overridden GetInstallerCommand may have rewritten it) and the path has characters that
+        /// cmd.exe would expand, since the script could then run a different file.
+        /// </summary>
+        private string PassPathToScript(string installerCmd, string path, string variableName)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return installerCmd;
+            }
+            if (installerCmd.Contains(path))
+            {
+                return installerCmd.Replace(path, "!" + variableName + "!");
+            }
+            if (path.IndexOfAny(new[] { '%', '!' }) >= 0)
+            {
+                LogWriter.PrintMessage("Refusing to run installer: its path cannot be passed to the launch script safely");
+                throw new InvalidDataException("Installer path cannot be passed to the launch script safely");
+            }
+            return installerCmd;
+        }
+
+        private void ReportUntrustedInstaller(AppCastItem item, string filePath, string description, string failureReason)
+        {
+            LogWriter.PrintMessage("Refusing to run {0}: {1}", description, failureReason);
+            CallFuncConsideringUIThreads(() => { DownloadedFileIsCorrupt?.Invoke(item, filePath); });
+            if (!IsDownloadingSilently())
+            {
+                UIFactory?.ShowDownloadErrorMessage(InvalidInstallerSignatureMessage, _appCastUrl, _applicationIcon);
+            }
         }
 
         /// <summary>
@@ -1489,6 +1648,7 @@ namespace NetSparkle
         public void CancelFileDownload()
         {
             LogWriter.PrintMessage("Canceling download...");
+            _downloadGeneration++;
             if (_webDownloadClient != null && _webDownloadClient.IsBusy)
             {
                 _webDownloadClient.CancelAsync();
@@ -1741,7 +1901,7 @@ namespace NetSparkle
         /// </summary>
         /// <param name="sender">not used.</param>
         /// <param name="e">used to determine if the download was successful.</param>
-        private void OnDownloadFinished(object sender, AsyncCompletedEventArgs e)
+        private async void OnDownloadFinished(object sender, AsyncCompletedEventArgs e)
         {
             bool shouldShowUIItems = !IsDownloadingSilently();
 
@@ -1800,6 +1960,27 @@ namespace NetSparkle
             }
 
             bool isSignatureInvalid = validationRes == ValidationResult.Invalid; // if Unchecked, we accept download as valid
+            // The fields can change while the check below is awaited, so the rest works on these copies.
+            AppCastItem item = _itemBeingDownloaded ?? _itemReadyToInstall;
+            string downloadedFile = _downloadTempFileName;
+            int downloadGeneration = _downloadGeneration;
+            if (!isSignatureInvalid)
+            {
+                // Off the UI thread: a revocation check can wait on the network. A file that has
+                // disappeared is rejected by the check rather than skipping it.
+                string codeSignatureFailureReason = null;
+                if (!await Task.Run(() => VerifyInstaller(downloadedFile, out codeSignatureFailureReason)))
+                {
+                    LogWriter.PrintMessage("Downloaded installer is not trusted: {0}", codeSignatureFailureReason);
+                    isSignatureInvalid = true;
+                }
+                if (downloadGeneration != _downloadGeneration)
+                {
+                    // Canceled, or another download was started, while the check was running.
+                    LogWriter.PrintMessage("Download was canceled or replaced while it was being checked");
+                    return;
+                }
+            }
             if (shouldShowUIItems)
             {
                 ProgressWindow?.FinishedDownloadingFile(!isSignatureInvalid);
@@ -1807,9 +1988,9 @@ namespace NetSparkle
             // signature of file isn't valid so exit with error
             if (isSignatureInvalid)
             {
-                LogWriter.PrintMessage("Invalid signature for downloaded file for app cast: {0}", _downloadTempFileName);
-                string errorMessage = "Downloaded file has invalid signature!";
-                DownloadedFileIsCorrupt?.Invoke(_itemBeingDownloaded, _downloadTempFileName);
+                LogWriter.PrintMessage("Invalid signature for downloaded file for app cast: {0}", downloadedFile);
+                string errorMessage = InvalidInstallerSignatureMessage;
+                DownloadedFileIsCorrupt?.Invoke(item, downloadedFile);
                 // Default to showing errors in the progress window. Only go to the UIFactory to show errors if necessary.
                 if (shouldShowUIItems && ProgressWindow != null && !ProgressWindow.DisplayErrorMessage(errorMessage))
                 {
@@ -1819,16 +2000,19 @@ namespace NetSparkle
             }
             else
             {
-                FinishedDownloading?.Invoke(_downloadTempFileName);
+                FinishedDownloading?.Invoke(downloadedFile);
                 LogWriter.PrintMessage("DSA Signature is valid. File successfully downloaded!");
-                DownloadedFileReady?.Invoke(_itemBeingDownloaded, _downloadTempFileName);
+                DownloadedFileReady?.Invoke(item, downloadedFile);
                 bool shouldInstallAndRelaunch = UserInteractionMode == UserInteractionMode.DownloadAndInstall;
                 if (shouldInstallAndRelaunch)
                 {
                     ProgressWindowCompleted(this, new DownloadInstallArgs(true));
                 }
             }
-            _itemBeingDownloaded = null;
+            if (ReferenceEquals(_itemBeingDownloaded, item))
+            {
+                _itemBeingDownloaded = null;
+            }
         }
     }
 }
